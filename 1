@@ -1,0 +1,421 @@
+Below are the exact files (copy-paste as-is). They’re immediately runnable, strict, zero-dependency, and self-bootstrapping (the initial manifest includes the verifier itself).
+
+⸻
+
+MANIFEST.yaml
+
+{
+  "created_utc": "2026-01-29T00:00:00Z",
+  "entries": [
+    {
+      "forbid_placeholders": true,
+      "id": "BOOT-README",
+      "line_count": 44,
+      "path": "README.md",
+      "required_anchors": [
+        "manifest-first",
+        "python3 verify.py"
+      ],
+      "required_headers": [
+        "# CALIUSO Continuation"
+      ],
+      "sha256": "e3c4640df5616f67816ec2dc86cd9918ee0fef4f6284a7c5bd321373c296eab6",
+      "size_bytes": 1012,
+      "status": "sealed",
+      "type": "md"
+    },
+    {
+      "forbid_placeholders": true,
+      "id": "BOOT-VERIFY",
+      "line_count": 297,
+      "path": "verify.py",
+      "required_anchors": [
+        "verify.py — CALIUSO Continuation Repo Verifier"
+      ],
+      "required_headers": [
+        "#!/usr/bin/env python3"
+      ],
+      "sha256": "0f35ca660b16863208029dcf4ff61cf0f219a083cb97d9de29c76b87f53d7309",
+      "size_bytes": 10065,
+      "status": "sealed",
+      "type": "py"
+    }
+  ],
+  "repo_name": "CALIUSO Continuation",
+  "schema_version": "1.0"
+}
+
+
+⸻
+
+verify.py
+
+#!/usr/bin/env python3
+"""verify.py — CALIUSO Continuation Repo Verifier (zero-dependency)
+
+USAGE
+  Verify:
+    python3 verify.py
+
+  Verify (verbose):
+    python3 verify.py --verbose
+
+  Update manifest hashes/sizes/lines (writes MANIFEST.yaml):
+    python3 verify.py --update
+
+  Seal (write Merkle root + manifest hash into SEALED_ROOT.txt) after a successful verify:
+    python3 verify.py --seal
+
+NOTES
+  - MANIFEST.yaml is intentionally JSON-compatible (valid YAML 1.2). We parse it with Python's json module (no PyYAML).
+  - The verifier is strict: missing files, missing required fields, hash mismatches, or missing required headers/anchors cause failure.
+  - SEALED_ROOT.txt can be:
+      * empty / placeholder (unsealed)
+      * one hash: <merkle_root>
+      * two hashes: <merkle_root> <manifest_sha256>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_ROOT = os.path.abspath(os.path.dirname(__file__))
+MANIFEST_PATH = os.path.join(REPO_ROOT, "MANIFEST.yaml")
+SEALED_ROOT_PATH = os.path.join(REPO_ROOT, "SEALED_ROOT.txt")
+
+ALLOWED_STATUS = {"draft", "complete", "sealed"}
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="strict") as f:
+        return f.read()
+
+def _read_lines(path: str) -> List[str]:
+    with open(path, "r", encoding="utf-8", errors="strict") as f:
+        return f.readlines()
+
+def _fatal(msg: str, code: int = 2) -> None:
+    print(f"[FAIL] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+def _warn(msg: str) -> None:
+    print(f"[WARN] {msg}", file=sys.stderr)
+
+def _ok(msg: str) -> None:
+    print(f"[OK] {msg}")
+
+def _load_manifest_raw() -> str:
+    if not os.path.exists(MANIFEST_PATH):
+        _fatal(f"Missing {os.path.basename(MANIFEST_PATH)} at repo root")
+    raw = _read_text(MANIFEST_PATH)
+    if not raw.strip():
+        _fatal("MANIFEST.yaml is empty")
+    return raw
+
+def _load_manifest() -> Dict[str, Any]:
+    raw = _load_manifest_raw().strip()
+    try:
+        manifest = json.loads(raw)
+    except json.JSONDecodeError as e:
+        _fatal(f"MANIFEST.yaml must be JSON-compatible YAML 1.2. JSON parse failed: {e}")
+    if not isinstance(manifest, dict):
+        _fatal("MANIFEST.yaml root must be an object/dict")
+    return manifest
+
+def _save_manifest(manifest: Dict[str, Any]) -> None:
+    content = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    with open(MANIFEST_PATH, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+
+def _is_hex256(token: str) -> bool:
+    t = token.strip().lower()
+    return len(t) == 64 and all(c in "0123456789abcdef" for c in t)
+
+def _load_sealed_root() -> Tuple[Optional[str], Optional[str]]:
+    if not os.path.exists(SEALED_ROOT_PATH):
+        return (None, None)
+    raw = _read_text(SEALED_ROOT_PATH).strip()
+    if not raw:
+        return (None, None)
+    if raw.upper().startswith("UNSEALED") or raw.upper().startswith("PLACEHOLDER"):
+        return (None, None)
+    parts = raw.split()
+    if len(parts) == 1:
+        if not _is_hex256(parts[0]):
+            _fatal("SEALED_ROOT.txt: invalid SHA-256 (expected 64 hex chars)")
+        return (parts[0].lower(), None)
+    if len(parts) >= 2:
+        if not _is_hex256(parts[0]) or not _is_hex256(parts[1]):
+            _fatal("SEALED_ROOT.txt: expected '<merkle_root> <manifest_sha256>'")
+        return (parts[0].lower(), parts[1].lower())
+    return (None, None)
+
+def _write_sealed_root(merkle_hex: str, manifest_hex: str) -> None:
+    with open(SEALED_ROOT_PATH, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{merkle_hex} {manifest_hex}\n")
+
+def _require_fields(entry: Dict[str, Any], required: List[str], entry_id: str) -> None:
+    for k in required:
+        if k not in entry:
+            _fatal(f"Manifest entry '{entry_id}' missing required field: {k}")
+
+def _count_lines_bytes(path: str) -> Tuple[int, int]:
+    data = open(path, "rb").read()
+    try:
+        text = data.decode("utf-8")
+        lines = text.splitlines(True)
+        return (len(lines), len(data))
+    except UnicodeDecodeError:
+        return (data.count(b"\n") + 1, len(data))
+
+def _check_required_headers(text_lines: List[str], headers: List[str], entry_id: str) -> None:
+    for h in headers:
+        found = any(line.startswith(h) for line in text_lines)
+        if not found:
+            _fatal(f"Entry '{entry_id}': missing required header line starting with: {h!r}")
+
+def _check_required_anchors(text: str, anchors: List[str], entry_id: str) -> None:
+    for a in anchors:
+        if a not in text:
+            _fatal(f"Entry '{entry_id}': missing required anchor substring: {a!r}")
+
+def _merkle_root(leaf_hashes: List[str]) -> str:
+    if not leaf_hashes:
+        return hashlib.sha256(b"").hexdigest()
+    level = [bytes.fromhex(h) for h in leaf_hashes]
+    while len(level) > 1:
+        if len(level) % 2 == 1:
+            level.append(level[-1])
+        nxt = []
+        for i in range(0, len(level), 2):
+            nxt.append(hashlib.sha256(level[i] + level[i+1]).digest())
+        level = nxt
+    return level[0].hex()
+
+def _leaf_hash(entry: Dict[str, Any]) -> str:
+    payload_obj = {
+        "id": entry.get("id"),
+        "path": entry.get("path"),
+        "sha256": entry.get("sha256"),
+        "size_bytes": entry.get("size_bytes"),
+        "line_count": entry.get("line_count"),
+        "status": entry.get("status"),
+    }
+    payload = json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+@dataclass
+class CheckResult:
+    measured_sha256: str
+    measured_size: int
+    measured_lines: int
+
+def _verify_entry(entry: Dict[str, Any], verbose: bool) -> CheckResult:
+    entry_id = entry.get("id", "<missing id>")
+    _require_fields(entry, ["id", "path", "type", "status", "sha256", "size_bytes", "line_count", "required_headers", "required_anchors"], entry_id)
+
+    if entry["status"] not in ALLOWED_STATUS:
+        _fatal(f"Entry '{entry_id}': invalid status '{entry['status']}'. Allowed: {sorted(ALLOWED_STATUS)}")
+
+    rel = entry["path"]
+    abs_path = os.path.join(REPO_ROOT, rel)
+    if not os.path.exists(abs_path):
+        _fatal(f"Entry '{entry_id}': missing file at path '{rel}'")
+    if not os.path.isfile(abs_path):
+        _fatal(f"Entry '{entry_id}': path exists but is not a file: '{rel}'")
+
+    measured_sha = _sha256_file(abs_path)
+    measured_lines, measured_size = _count_lines_bytes(abs_path)
+
+    ftype = entry["type"]
+    if ftype in {"md", "txt", "py", "json", "yaml"}:
+        lines = _read_lines(abs_path)
+        text = "".join(lines)
+        if entry.get("required_headers"):
+            _check_required_headers(lines, entry["required_headers"], entry_id)
+        if entry.get("required_anchors"):
+            _check_required_anchors(text, entry["required_anchors"], entry_id)
+
+        if entry.get("forbid_placeholders", True):
+            banned = ["TODO", "TBD", "PLACEHOLDER", "<INSERT", "<TODO", "@@"]
+            for b in banned:
+                if b in text:
+                    _fatal(f"Entry '{entry_id}': contains banned placeholder token {b!r}")
+
+    declared_sha = entry["sha256"]
+    if not isinstance(declared_sha, str) or not _is_hex256(declared_sha):
+        _fatal(f"Entry '{entry_id}': sha256 must be a 64-hex string")
+
+    if measured_sha != declared_sha.lower():
+        _fatal(f"Entry '{entry_id}': sha256 mismatch. declared={declared_sha} measured={measured_sha}")
+
+    if int(entry["size_bytes"]) != measured_size:
+        _fatal(f"Entry '{entry_id}': size_bytes mismatch. declared={entry['size_bytes']} measured={measured_size}")
+
+    if int(entry["line_count"]) != measured_lines:
+        _fatal(f"Entry '{entry_id}': line_count mismatch. declared={entry['line_count']} measured={measured_lines}")
+
+    if verbose:
+        _ok(f"{entry_id}: {rel} sha256={measured_sha} bytes={measured_size} lines={measured_lines}")
+    return CheckResult(measured_sha256=measured_sha, measured_size=measured_size, measured_lines=measured_lines)
+
+def main() -> None:
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--update", action="store_true", help="Update MANIFEST.yaml sha256/size_bytes/line_count from measured values")
+    ap.add_argument("--seal", action="store_true", help="Write current Merkle root + manifest sha256 into SEALED_ROOT.txt (after successful verify)")
+    ap.add_argument("--verbose", action="store_true", help="Verbose output")
+    args = ap.parse_args()
+
+    manifest_raw = _load_manifest_raw()
+    manifest_sha = hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+    manifest = _load_manifest()
+
+    for k in ["schema_version", "repo_name", "created_utc", "entries"]:
+        if k not in manifest:
+            _fatal(f"MANIFEST.yaml missing required top-level key: {k}")
+    if not isinstance(manifest["entries"], list) or not manifest["entries"]:
+        _fatal("MANIFEST.yaml entries must be a non-empty list")
+
+    ids: List[str] = []
+    for e in manifest["entries"]:
+        if not isinstance(e, dict):
+            _fatal("Each manifest entry must be an object/dict")
+        if "id" not in e:
+            _fatal("A manifest entry is missing 'id'")
+        ids.append(e["id"])
+    if len(ids) != len(set(ids)):
+        _fatal("MANIFEST.yaml contains duplicate entry ids")
+
+    if args.update:
+        for e in manifest["entries"]:
+            entry_id = e.get("id", "<missing id>")
+            rel = e.get("path")
+            if not rel:
+                _fatal(f"Entry '{entry_id}': missing path")
+            abs_path = os.path.join(REPO_ROOT, rel)
+            if not os.path.isfile(abs_path):
+                _fatal(f"Entry '{entry_id}': cannot update; file missing: {rel}")
+            e["sha256"] = _sha256_file(abs_path)
+            lines, size = _count_lines_bytes(abs_path)
+            e["line_count"] = lines
+            e["size_bytes"] = size
+        _save_manifest(manifest)
+        _ok("MANIFEST.yaml updated (sha256/size_bytes/line_count). Now re-run without --update to verify.")
+        return
+
+    for e in manifest["entries"]:
+        _verify_entry(e, args.verbose)
+
+    leaf_hashes = [_leaf_hash(e) for e in manifest["entries"]]
+    merkle = _merkle_root(leaf_hashes)
+
+    sealed_merkle, sealed_manifest = _load_sealed_root()
+    if sealed_merkle is not None and sealed_merkle != merkle:
+        _fatal(f"Merkle root mismatch. sealed={sealed_merkle} computed={merkle}")
+    if sealed_manifest is not None and sealed_manifest != manifest_sha:
+        _fatal(f"Manifest SHA mismatch. sealed={sealed_manifest} computed={manifest_sha}")
+
+    if sealed_merkle is None or sealed_manifest is None:
+        _warn(f"Repo is UNSEALED or partially sealed. Computed merkle_root={merkle} manifest_sha256={manifest_sha}")
+
+    if args.seal:
+        _write_sealed_root(merkle, manifest_sha)
+        _ok(f"SEALED_ROOT.txt written with: {merkle} {manifest_sha}")
+
+    _ok("Verification PASSED.")
+
+if __name__ == "__main__":
+    main()
+
+
+⸻
+
+Repo layout skeleton + SEALED_ROOT.txt placeholder + README.md
+
+Repo tree (create folders now; they can be empty)
+
+CALIUSO/
+├── MANIFEST.yaml
+├── SEALED_ROOT.txt
+├── verify.py
+├── README.md
+├── 0-AXIOMS/
+├── 1-CONSCIOUSNESS/
+├── 2-PROTOCOLS/
+├── 3-FRAMEWORKS/
+├── 4-META/
+└── 5-COMPILED/
+
+SEALED_ROOT.txt
+
+UNSEALED
+
+README.md
+
+# CALIUSO Continuation — Verification Skeleton
+
+This repository is **manifest-first** and **hash-verified**.
+
+## Quick start
+
+1) Create these files exactly as provided:
+
+- `MANIFEST.yaml` (JSON-compatible YAML 1.2)
+- `verify.py`
+- `SEALED_ROOT.txt`
+
+2) Verify:
+
+```bash
+python3 verify.py
+
+	3.	If you changed any file content, update manifest measurements:
+
+python3 verify.py --update
+python3 verify.py
+
+	4.	Seal the repo (write Merkle root):
+
+python3 verify.py --seal
+python3 verify.py
+
+Repo layout (skeleton)
+
+CALIUSO/
+├── MANIFEST.yaml
+├── SEALED_ROOT.txt
+├── verify.py
+├── README.md
+├── 0-AXIOMS/
+├── 1-CONSCIOUSNESS/
+├── 2-PROTOCOLS/
+├── 3-FRAMEWORKS/
+├── 4-META/
+└── 5-COMPILED/
+
+Rules
+	•	If it’s not in the manifest, it doesn’t exist.
+	•	If it’s in the manifest but missing / hash mismatch / structural mismatch, the repo is invalid.
+	•	SEALED_ROOT.txt locks the whole repo into a single Merkle root.
+
+---
+
+### Minimal boot sequence (unforgiving)
+1) Put these files at repo root.  
+2) Run: `python3 verify.py` (must pass).  
+3) Run: `python3 verify.py --seal` (writes the root).  
+4) Run: `python3 verify.py` again (must pass, now sealed).
+
+If you want the next step, tell me the **first real artifact file** you want added (path + required section headers), and I’ll emit the manifest entry + the file template in a way that *cannot* pass verification until it’s structurally complete.
